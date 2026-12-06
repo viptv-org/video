@@ -11,6 +11,8 @@ export interface SubtitleSyncRecord {
   state: 'observing' | 'accepted' | 'ambiguous' | 'unavailable';
   manual: boolean;
   correction: { anchorUs: number; offsetUs: number; scale: number } | null;
+  reason?: string | null;
+  evidence?: Record<string, unknown> | null;
 }
 export interface SubtitleWindow { readonly texts: readonly string[]; readonly deferred: boolean; }
 const MAX_CUES = 4096;

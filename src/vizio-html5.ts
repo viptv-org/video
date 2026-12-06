@@ -192,7 +192,7 @@ export class VizioHtml5Adapter extends SessionPlayer {
         try { this.resetProgressObservation(); this.media.currentTime = target; } catch { /* browser may delay seek until a later ready state */ }
         this.update(sessionId, {
           state: this.pauseRequested ? 'paused' : 'ready',
-          time: { positionSeconds: this.timelineOffsetSeconds + target, durationSeconds: this.titleDuration() },
+          time: this.publishableTime(this.timelineOffsetSeconds + target),
           tracks: this.tracks(),
           error: null,
         });
@@ -288,6 +288,8 @@ export class VizioHtml5Adapter extends SessionPlayer {
         // so three in a row with no successful load in between escalates to a
         // classified error the UI can surface; any successful load resets it.
         let consecutiveNetworkFailures = 0;
+        let mediaErrorRecoveries = 0;
+        let networkErrorRecoveries = 0;
         const publishTracks = () => {
           if (!this.isCurrent(sessionId)) return;
           this.update(sessionId, { tracks: this.tracks(), qualities: (hls.levels ?? []).map((level, index) => ({
@@ -299,22 +301,44 @@ export class VizioHtml5Adapter extends SessionPlayer {
             if (this.isCurrent(sessionId) && this.hls === hls) this.applySubtitleIntent();
           });
         };
+        const publishBuffered = () => {
+          if (this.isCurrent(sessionId) && this.hls === hls) this.onProgress();
+        };
         hls.on(Hls.Events.MANIFEST_PARSED, publishTracks);
         hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, publishTracks);
         hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, publishTracks);
         hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, publishTracks);
         hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, publishTracks);
+        hls.on(Hls.Events.BUFFER_APPENDED, publishBuffered);
+        hls.on(Hls.Events.FRAG_BUFFERED, publishBuffered);
         hls.on(Hls.Events.LEVEL_UPDATED, () => { consecutiveNetworkFailures = 0; });
         hls.on(Hls.Events.FRAG_LOADED, () => { consecutiveNetworkFailures = 0; });
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (!this.isCurrent(sessionId)) return;
-          if (!data.fatal && data.response?.code !== 406) {
+          const status = data.response?.code;
+          if (!data.fatal && status !== 406) {
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR && ++consecutiveNetworkFailures >= 3) {
               failOpen(new PlayerOperationError('connection-failed', 'The stream connection kept failing. Retry playback or choose another source.', undefined, 'network'));
             }
             return;
           }
-          failOpen(new PlayerOperationError(data.response?.code === 406 ? 'unsupported-format' : data.type === Hls.ErrorTypes.NETWORK_ERROR ? 'connection-failed' : 'unsupported-format', 'The selected HLS source could not be played.', undefined, data.response?.code === 406 ? 'container' : undefined));
+          if (status !== 406 && this.frameProgressVerified) {
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaErrorRecoveries < 1) {
+              mediaErrorRecoveries += 1;
+              hls.recoverMediaError();
+              return;
+            }
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkErrorRecoveries < 1 && ![401, 403, 404, 406, 410].includes(status ?? 0)) {
+              networkErrorRecoveries += 1;
+              hls.startLoad();
+              return;
+            }
+          }
+          const code = status === 406 ? 'unsupported-format' : data.type === Hls.ErrorTypes.NETWORK_ERROR ? 'connection-failed' : 'unsupported-format';
+          const message = status !== 406 && this.frameProgressVerified
+            ? 'Playback was interrupted. Retry playback or choose another source.'
+            : 'The selected HLS source could not be played.';
+          failOpen(new PlayerOperationError(code, message, undefined, status === 406 ? 'container' : undefined));
         });
         hls.attachMedia(this.media as HTMLMediaElement);
         hls.loadSource(url.href);
@@ -408,7 +432,7 @@ export class VizioHtml5Adapter extends SessionPlayer {
       const target = boundedPosition(positionSeconds - this.timelineOffsetSeconds, knownDuration(this.media.duration));
       this.resetProgressObservation();
       this.media.currentTime = target;
-      this.update(sessionId, { time: { positionSeconds: this.timelineOffsetSeconds + target, durationSeconds: this.titleDuration() } });
+      this.update(sessionId, { time: this.publishableTime(this.timelineOffsetSeconds + target) });
     } catch (cause) {
       const error = new PlayerOperationError('seek-failed', 'The browser could not seek the selected source.', cause);
       this.fail(sessionId, error.toFailure());
@@ -614,7 +638,7 @@ export class VizioHtml5Adapter extends SessionPlayer {
     const sessionId = this.snapshot.sessionId;
     if (!this.isCurrent(sessionId)) return;
     this.applySubtitleIntent();
-    this.update(sessionId, { diagnostics: this.snapshot.diagnostics ? { ...this.snapshot.diagnostics, width: this.media.videoWidth, height: this.media.videoHeight, ...this.frameDiagnostics() } : undefined, time: { positionSeconds: this.timelineOffsetSeconds + this.media.currentTime, durationSeconds: this.titleDuration() }, tracks: this.tracks() });
+    this.update(sessionId, { diagnostics: this.snapshot.diagnostics ? { ...this.snapshot.diagnostics, width: this.media.videoWidth, height: this.media.videoHeight, ...this.frameDiagnostics() } : undefined, time: this.publishableTime(), tracks: this.tracks() });
   }
 
   private onCanPlay(): void { this.onMetadata(); }
@@ -682,8 +706,8 @@ export class VizioHtml5Adapter extends SessionPlayer {
     if (this.media.error || this.snapshot.state === 'error') return;
     this.update(this.snapshot.sessionId, { time: this.publishableTime() });
   }
-  private publishableTime(): { positionSeconds: number; durationSeconds: number | null; bufferedRanges?: { start: number; end: number }[]; bufferedEndSeconds?: number | null } {
-    const time = { positionSeconds: this.timelineOffsetSeconds + this.media.currentTime, durationSeconds: this.titleDuration() };
+  private publishableTime(positionOverride?: number): { positionSeconds: number; durationSeconds: number | null; bufferedRanges?: { start: number; end: number }[]; bufferedEndSeconds?: number | null } {
+    const time = { positionSeconds: positionOverride ?? (this.timelineOffsetSeconds + this.media.currentTime), durationSeconds: this.titleDuration() };
     const ranges = this.engineBufferedRanges();
     if (!ranges) return time;
     return { ...time, bufferedRanges: ranges, bufferedEndSeconds: ranges[ranges.length - 1]?.end ?? null };
