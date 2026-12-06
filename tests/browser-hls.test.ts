@@ -2,15 +2,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { VizioHtml5Adapter } from '../src/vizio-html5';
 import type { HtmlMediaLike } from '../src/vizio-html5';
 
-const hls = vi.hoisted(() => ({ supported: true, instances: [] as Array<{ config: { fetchSetup: (context: { url: string }, init?: RequestInit) => Request }; destroy: ReturnType<typeof vi.fn>; loadSource: ReturnType<typeof vi.fn>; listeners: Record<string, (event: string, data: { fatal: boolean; type: string; response?: { code: number } }) => void> }> }));
+const hls = vi.hoisted(() => ({ supported: true, instances: [] as Array<{ config: { fetchSetup: (context: { url: string }, init?: RequestInit) => Request }; destroy: ReturnType<typeof vi.fn>; loadSource: ReturnType<typeof vi.fn>; listeners: Record<string, (event: string, data: { fatal: boolean; type: string; details?: string; frag?: { type?: string }; response?: { code: number } }) => void> }> }));
 vi.mock('hls.js', () => ({ FetchLoader: class {}, default: class {
   static isSupported = () => hls.supported;
   static Events = { ERROR: 'error', LEVEL_UPDATED: 'levelUpdated', FRAG_LOADED: 'fragLoaded' };
   static ErrorTypes = { NETWORK_ERROR: 'network' };
+  static ErrorDetails = { SUBTITLE_LOAD_ERROR: 'subtitleTrackLoadError', SUBTITLE_TRACK_LOAD_TIMEOUT: 'subtitleTrackLoadTimeOut' };
   destroy = vi.fn(); loadSource = vi.fn(); attachMedia = vi.fn();
-  listeners: Record<string, (event: string, data: { fatal: boolean; type: string; response?: { code: number } }) => void> = {};
+  listeners: Record<string, (event: string, data: { fatal: boolean; type: string; details?: string; frag?: { type?: string }; response?: { code: number } }) => void> = {};
   constructor(readonly config: { fetchSetup: (context: { url: string }, init?: RequestInit) => Request }) { hls.instances.push(this); }
-  on(event: string, callback: (event: string, data: { fatal: boolean; type: string; response?: { code: number } }) => void) { this.listeners[event] = callback; }
+  on(event: string, callback: (event: string, data: { fatal: boolean; type: string; details?: string; frag?: { type?: string }; response?: { code: number } }) => void) { this.listeners[event] = callback; }
 } }));
 class Media implements HtmlMediaLike {
   src = ''; currentTime = 0; duration = 90; paused = true; ended = false; error: { code: number; message?: string } | null = null;
@@ -402,4 +403,26 @@ it('retires native frame callbacks before the same-session HLS-to-MSE handoff', 
     media.emit('playing');callbacks[2](0,{mediaTime:1,presentedFrames:1});media.emit('timeupdate');
     expect(player.snapshot.diagnostics?.presentedFrames).toBe(1);
   } finally {await player.dispose();vi.useRealTimers();}
+});
+
+it('does not tear down active HLS video playback on non-fatal subtitle fragment errors', async () => {
+  const media = new Media();
+  Object.defineProperty(media, 'videoWidth', { value: 1920 });
+  Object.defineProperty(media, 'getVideoPlaybackQuality', { value: () => ({ totalVideoFrames: 5 }) });
+  const player = new VizioHtml5Adapter(media);
+  try {
+    const opening = player.open({ url: url(), kind: 'vod' });
+    media.emit('loadedmetadata');
+    await opening;
+    media.paused = false;
+    media.emit('playing');
+    const instance = hls.instances[0];
+    for (let i = 0; i < 4; i++) {
+      instance.listeners.error('error', { fatal: false, type: 'network', frag: { type: 'subtitle' }, response: { code: 502 } });
+    }
+    expect(player.snapshot.state).toBe('playing');
+    expect(player.snapshot.error).toBeNull();
+  } finally {
+    await player.dispose();
+  }
 });

@@ -316,7 +316,14 @@ export class VizioHtml5Adapter extends SessionPlayer {
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (!this.isCurrent(sessionId)) return;
           const status = data.response?.code;
+          const details = data.details as string | undefined;
+          const isSubtitleError = data.frag?.type === 'subtitle'
+            || details === (Hls.ErrorDetails?.SUBTITLE_LOAD_ERROR ?? 'subtitleTrackLoadError')
+            || details === (Hls.ErrorDetails?.SUBTITLE_TRACK_LOAD_TIMEOUT ?? 'subtitleTrackLoadTimeOut');
           if (!data.fatal && status !== 406) {
+            // Missing or transient subtitle segment/playlist failures must never
+            // tear down active video playback.
+            if (isSubtitleError) return;
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR && ++consecutiveNetworkFailures >= 3) {
               failOpen(new PlayerOperationError('connection-failed', 'The stream connection kept failing. Retry playback or choose another source.', undefined, 'network'));
             }
