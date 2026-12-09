@@ -1,8 +1,27 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VizioHtml5Adapter } from '../src/vizio-html5';
 import type { HtmlMediaLike } from '../src/vizio-html5';
 
-const hls = vi.hoisted(() => ({ supported: true, instances: [] as Array<{ config: { fetchSetup: (context: { url: string }, init?: RequestInit) => Request }; destroy: ReturnType<typeof vi.fn>; loadSource: ReturnType<typeof vi.fn>; listeners: Record<string, (event: string, data: { fatal: boolean; type: string; details?: string; frag?: { type?: string }; response?: { code: number } }) => void> }> }));
+const defaultUa = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent');
+const defaultVendor = Object.getOwnPropertyDescriptor(Navigator.prototype, 'vendor');
+function setBrowser(userAgent: string, vendor: string) {
+  Object.defineProperty(navigator, 'userAgent', { configurable: true, value: userAgent });
+  Object.defineProperty(navigator, 'vendor', { configurable: true, value: vendor });
+}
+function useAppleSafari() {
+  setBrowser(
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
+    'Apple Computer, Inc.',
+  );
+}
+function restoreBrowser() {
+  if (defaultUa) Object.defineProperty(navigator, 'userAgent', defaultUa);
+  else delete (navigator as unknown as Record<string, unknown>).userAgent;
+  if (defaultVendor) Object.defineProperty(navigator, 'vendor', defaultVendor);
+  else delete (navigator as unknown as Record<string, unknown>).vendor;
+}
+
+const hls = vi.hoisted(() => ({ supported: true, instances: [] as Array<{ config: Record<string, unknown> & { fetchSetup: (context: { url: string }, init?: RequestInit) => Request }; destroy: ReturnType<typeof vi.fn>; loadSource: ReturnType<typeof vi.fn>; listeners: Record<string, (event: string, data: { fatal: boolean; type: string; details?: string; frag?: { type?: string }; response?: { code: number } }) => void> }> }));
 vi.mock('hls.js', () => ({ FetchLoader: class {}, default: class {
   static isSupported = () => hls.supported;
   static Events = { ERROR: 'error', LEVEL_UPDATED: 'levelUpdated', FRAG_LOADED: 'fragLoaded' };
@@ -10,7 +29,7 @@ vi.mock('hls.js', () => ({ FetchLoader: class {}, default: class {
   static ErrorDetails = { SUBTITLE_LOAD_ERROR: 'subtitleTrackLoadError', SUBTITLE_TRACK_LOAD_TIMEOUT: 'subtitleTrackLoadTimeOut' };
   destroy = vi.fn(); loadSource = vi.fn(); attachMedia = vi.fn();
   listeners: Record<string, (event: string, data: { fatal: boolean; type: string; details?: string; frag?: { type?: string }; response?: { code: number } }) => void> = {};
-  constructor(readonly config: { fetchSetup: (context: { url: string }, init?: RequestInit) => Request }) { hls.instances.push(this); }
+  constructor(readonly config: Record<string, unknown> & { fetchSetup: (context: { url: string }, init?: RequestInit) => Request }) { hls.instances.push(this); }
   on(event: string, callback: (event: string, data: { fatal: boolean; type: string; details?: string; frag?: { type?: string }; response?: { code: number } }) => void) { this.listeners[event] = callback; }
 } }));
 class Media implements HtmlMediaLike {
@@ -25,10 +44,11 @@ class Media implements HtmlMediaLike {
   emit(event: string) { this.events.dispatchEvent(new Event(event)); }
 }
 const url = () => `${window.location.origin}/media/session/cap/index.m3u8`;
-beforeEach(() => { hls.supported = true; hls.instances.length = 0; });
+beforeEach(() => { hls.supported = true; hls.instances.length = 0; restoreBrowser(); });
+afterEach(() => { restoreBrowser(); });
 
 it('accepts advancing native playback when the host reports frame APIs as unreliable', async () => {
- vi.useFakeTimers();const media=new Media();media.nativeHls=true;
+ vi.useFakeTimers();useAppleSafari();const media=new Media();media.nativeHls=true;
  Object.defineProperties(media,{videoWidth:{value:0},videoHeight:{value:0},readyState:{value:4},getVideoPlaybackQuality:{value:()=>({totalVideoFrames:0})}});
  const player=new VizioHtml5Adapter(media,{unreliableFrameReporting:true});
  try{
@@ -96,8 +116,9 @@ it.each(['stalled','paused','jump','seek'] as const)('rejects %s clocks even wit
 });
 
 describe('HTML HLS delivery', () => {
-  it('bounds native HLS startup without metadata and retries the same URL only once', async () => {
+  it('bounds native HLS startup without metadata and retries the same URL only once on Apple Safari', async () => {
     vi.useFakeTimers();
+    useAppleSafari();
     const media=new Media();media.nativeHls=true;
     const player=new VizioHtml5Adapter(media);
     try {
@@ -114,8 +135,9 @@ describe('HTML HLS delivery', () => {
       expect(hls.instances).toHaveLength(1);
     } finally {await player.dispose();vi.useRealTimers();}
   });
-  it('retries the same HLS URL when native video exposes no requested subtitle rendition', async () => {
+  it('retries the same HLS URL when native video exposes no requested subtitle rendition on Apple Safari', async () => {
     vi.useFakeTimers();
+    useAppleSafari();
     const media=new Media();media.nativeHls=true;media.currentTime=0;
     const player=new VizioHtml5Adapter(media);
     try {
@@ -133,12 +155,64 @@ describe('HTML HLS delivery', () => {
       expect(hls.instances).toHaveLength(1);
     } finally { await player.dispose();vi.useRealTimers(); }
   });
-  it('prefers native HLS even when MSE is available', async () => {
+  it('prefers hls.js over bogus native HLS hints on Vizio/Chromium Smart TVs and tunes hls.js for low-CPU TVs', async () => {
+    setBrowser(
+      'Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.121 Safari/537.36 VIZIO/1.0 SmartCast',
+      'Google Inc.',
+    );
+    const media = new Media(); media.nativeHls = true;
+    const player = new VizioHtml5Adapter(media);
+    const opening = player.open({ url: url(), kind: 'vod', paused: true });
+    media.emit('loadedmetadata'); await opening;
+    expect(media.src).toBe('');
+    expect(hls.instances).toHaveLength(1);
+    expect(hls.instances[0].loadSource).toHaveBeenCalledWith(url());
+    expect(hls.instances[0].config).toMatchObject({
+      enableWorker: true,
+      lowLatencyMode: false,
+      startFragPrefetch: true,
+      maxBufferLength: 45,
+      maxMaxBufferLength: 75,
+      backBufferLength: 30,
+      maxBufferSize: 60 * 1000 * 1000,
+      maxBufferHole: 0.5,
+      capLevelToPlayerSize: true,
+      manifestLoadingTimeOut: 12000,
+      manifestLoadingRetryDelay: 500,
+      levelLoadingTimeOut: 12000,
+      levelLoadingRetryDelay: 500,
+      fragLoadingTimeOut: 20000,
+      fragLoadingRetryDelay: 500,
+    });
+    await player.dispose();
+  });
+  it('prefers native HLS on genuine Apple Safari when MSE is available', async () => {
+    useAppleSafari();
     const media = new Media(); media.nativeHls = true;
     const player = new VizioHtml5Adapter(media);
     const opening = player.open({ url: url(), kind: 'vod', paused: true });
     media.emit('loadedmetadata'); await opening;
     expect(media.src).toBe(url()); expect(hls.instances).toHaveLength(0);
+    await player.dispose();
+  });
+  it('falls back to native HLS when Hls.isSupported() is false', async () => {
+    hls.supported = false;
+    const media = new Media(); media.nativeHls = true;
+    const player = new VizioHtml5Adapter(media);
+    const opening = player.open({ url: url(), kind: 'vod', paused: true });
+    media.emit('loadedmetadata'); await opening;
+    expect(media.src).toBe(url()); expect(hls.instances).toHaveLength(0);
+    await player.dispose();
+  });
+  it('attaches progressive and gateway range-proxied MP4 files directly to <video> without hls.js', async () => {
+    const media = new Media(); media.nativeHls = true;
+    const player = new VizioHtml5Adapter(media);
+    const mp4Url = `${window.location.origin}/media/session/cap/stream.mp4`;
+    const opening = player.open({ url: mp4Url, kind: 'vod', deliveryFormat: 'mp4', paused: true });
+    media.emit('loadedmetadata'); await opening;
+    expect(media.src).toBe(mp4Url);
+    expect(hls.instances).toHaveLength(0);
+    expect(player.snapshot.diagnostics?.transport).toBe('file');
     await player.dispose();
   });
   it('uses hls.js when native HLS is unavailable and destroys it on replacement/stop', async () => {
@@ -240,6 +314,7 @@ describe('HTML HLS delivery', () => {
     await player.dispose();
   });
   it('retries a native HLS demux failure locally on the same session after metadata, preserving paused position', async () => {
+    useAppleSafari();
     const media = new Media(); media.nativeHls = true;
     const player = new VizioHtml5Adapter(media);
     const opening = player.open({ url: url(), kind: 'vod', startAtSeconds: 37, paused: true, timelineOffsetSeconds: 100 });
@@ -262,6 +337,7 @@ describe('HTML HLS delivery', () => {
     await player.dispose();
   });
   it('cancels pending native-to-MSE recovery when stopped', async () => {
+    useAppleSafari();
     const media = new Media(); media.nativeHls = true;
     const player = new VizioHtml5Adapter(media);
     const opening = player.open({ url: url(), kind: 'vod' });
@@ -281,6 +357,7 @@ describe('HTML HLS delivery', () => {
 
 it('retries a silent native HLS stall despite metadata dimensions, then fails once if MSE also has no frames', async () => {
   vi.useFakeTimers();
+  useAppleSafari();
   try {
     const media = new Media(); media.nativeHls = true;
     Object.defineProperty(media, 'videoWidth', { configurable: true, value: 1920 });
@@ -299,6 +376,7 @@ it('retries a silent native HLS stall despite metadata dimensions, then fails on
 });
 it('does not judge paused native HLS metadata as a failed decoder before play is requested', async () => {
   vi.useFakeTimers();
+  useAppleSafari();
   try {
     const media = new Media(); media.nativeHls = true;
     Object.defineProperty(media, 'videoWidth', { value: 0 });
@@ -363,6 +441,7 @@ it('publishes measured decoded frames separately from metadata readiness', async
 });
 it('keeps the caller startup deadline through metadata and first-frame waiting', async () => {
   vi.useFakeTimers();
+  useAppleSafari();
   try {
     const media = new Media(); media.nativeHls = true;
     Object.defineProperty(media, 'videoWidth', { value: 1920 });
@@ -382,7 +461,7 @@ it('keeps the caller startup deadline through metadata and first-frame waiting',
 
 
 it('retires native frame callbacks before the same-session HLS-to-MSE handoff', async () => {
-  vi.useFakeTimers();const media=new Media();media.nativeHls=true;
+  vi.useFakeTimers();useAppleSafari();const media=new Media();media.nativeHls=true;
   Object.defineProperties(media,{videoWidth:{value:1920},getVideoPlaybackQuality:{value:()=>({totalVideoFrames:1})}});
   const callbacks:Array<(now:number,metadata:{mediaTime:number;presentedFrames:number})=>void>=[];
   const request=vi.fn((callback:(typeof callbacks)[number])=>{callbacks.push(callback);return callbacks.length;});
