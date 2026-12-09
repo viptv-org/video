@@ -74,7 +74,7 @@ export const VIZIO_HTML5_CAPABILITIES: PlayerCapabilities = {
   limitations: [
     'No public Vizio playback capability table is assumed; test the exact TV, firmware, source and duration.',
     'This adapter does not set request headers, cookies or audio tracks. Supply a backend-compatible signed/direct URL.',
-    'HLS uses native playback first, then hls.js/MSE transmuxing when supported; WebCodecs is not a decoder path.',
+    'HLS uses hls.js/MSE first on non-Safari browsers and native HLS on Apple Safari or when MSE is unavailable; WebCodecs is not a decoder path.',
     'Adaptive, DRM, seek and subtitle behavior are runtime probes, not platform-wide claims.',
   ],
 };
@@ -159,7 +159,8 @@ export class VizioHtml5Adapter extends SessionPlayer {
     this.videoFrameProgress = 'unavailable';
     this.startupDeadline = request.startupBudgetMs === undefined ? undefined : performance.now() + Math.max(0, Math.min(120_000, request.startupBudgetMs));
     const sessionId = this.startSession(request.kind);
-    this.update(sessionId, { diagnostics: { decision: request.deliveryDecision, engine: 'native-html', networkTransport: new URL(request.url, location.href).pathname.startsWith('/media/') ? 'browser-proxy' : 'direct', transport: /\.m3u8(?:[?#]|$)/i.test(request.url) ? 'hls' : 'file' }, volume: { level: this.media.volume ?? 1, muted: this.media.muted ?? false } });
+    const isHls = isHlsRequest(request);
+    this.update(sessionId, { diagnostics: { decision: request.deliveryDecision, engine: 'native-html', networkTransport: new URL(request.url, location.href).pathname.startsWith('/media/') ? 'browser-proxy' : 'direct', transport: isHls ? 'hls' : 'file' }, volume: { level: this.media.volume ?? 1, muted: this.media.muted ?? false } });
     this.activeKind = request.kind;
     this.timelineOffsetSeconds = nonNegative(request.timelineOffsetSeconds ?? 0);
     this.timelineDurationSeconds = request.timelineDurationSeconds;
@@ -268,16 +269,25 @@ export class VizioHtml5Adapter extends SessionPlayer {
         if (!Hls.isSupported()) throw new PlayerOperationError('unsupported-format', 'This browser cannot play HLS. Native HLS or MediaSource support is required.');
         const url = checkedMediaDelivery(request.url);
         const hls = new Hls({
-          // A 2016-2020 SmartCast TV's Wi-Fi commonly sustains ~5-10 Mbps with
-          // 150 ms latency; at a 4 Mbps rendition the previous 20 s forward
-          // window drained during single-segment hiccups and rebuffered every
-          // few seconds. 45 s forward (75 s hard ceiling) rides out transcode
-          // pacing jitter at ~20 MB RAM on this device class; the 30 s back
-          // buffer keeps seeks cheap.
+          // Tuned for low-CPU Smart TVs (e.g. Vizio SmartCast Chrome 85 ARMv7):
+          // offload transmuxing to a worker, avoid low-latency progressive chunk
+          // thrashing, prefetch the next fragment, and hold a 45 s forward / 30 s
+          // back buffer (~20-60 MB) with bounded timeouts and fast retries.
+          enableWorker: true,
+          lowLatencyMode: false,
+          startFragPrefetch: true,
           maxBufferLength: 45,
           maxMaxBufferLength: 75,
           backBufferLength: 30,
           maxBufferSize: 60 * 1000 * 1000,
+          maxBufferHole: 0.5,
+          capLevelToPlayerSize: true,
+          manifestLoadingTimeOut: 12000,
+          manifestLoadingRetryDelay: 500,
+          levelLoadingTimeOut: 12000,
+          levelLoadingRetryDelay: 500,
+          fragLoadingTimeOut: 20000,
+          fragLoadingRetryDelay: 500,
           loader: FetchLoader,
           fetchSetup: (context, init) => sessionMediaRequest(url.href, context.url, init),
         });
@@ -351,10 +361,15 @@ export class VizioHtml5Adapter extends SessionPlayer {
         hls.loadSource(url.href);
       };
       try {
-        const isHls = /\.m3u8(?:[?#]|$)/i.test(request.url);
-        if (isHls && !supportsNativeHls(this.media)) startMse();
+        const mseSupported = typeof Hls?.isSupported === 'function' && Hls.isSupported();
+        // Smart TV Chromium builds (Vizio SmartCast Chrome 85, webOS/Tizen forks)
+        // advertise native HLS via canPlayType("maybe") then stall for up to 8s on
+        // fMP4 CMAF or WebVTT playlists. Prefer MSE hls.js first on all non-Safari
+        // browsers, keeping native HLS for Apple Safari or when MSE is unavailable.
+        const preferNativeHls = supportsNativeHls(this.media) && (!mseSupported || isAppleSafari());
+        if (isHls && !preferNativeHls) startMse();
         else {
-          if (isHls && Hls.isSupported()) {
+          if (isHls && mseSupported) {
             // A native MIME hint is not decode evidence. Some Chromium builds
             // advertise HLS, then reject valid MPEG-TS playlists after metadata.
             // Retry that exact capability locally once, before server escalation.
@@ -784,6 +799,22 @@ function tracksFromMedia(media: HtmlMediaLike): PlayerTracks {
   const audio = Array.from(media.audioTracks ?? []).map((track, index) => ({ id: `audio:${index}`, label: track.label || track.language || `Audio ${index + 1}`, language: track.language, available: true }));
   const selectedAudio = Array.from(media.audioTracks ?? []).findIndex(track => track.enabled);
   return { audio, text, selectedAudioId: selectedAudio >= 0 ? `audio:${selectedAudio}` : null, selectedTextId };
+}
+
+function isAppleSafari(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent ?? '';
+  const vendor = navigator.vendor ?? '';
+  return /\bSafari\b/i.test(ua)
+    && /\bApple Computer\b/i.test(vendor)
+    && !/\b(?:Chrome|CriOS|Chromium|Edg|OPR|VIZIO|SmartCast|Conjure|Web0S|webOS|Tizen)\b/i.test(ua);
+}
+
+function isHlsRequest(request: OpenPlayerRequest): boolean {
+  const format = request.deliveryFormat?.toLowerCase();
+  if (format === 'mp4' || format === 'm4v' || format === 'mov' || format === 'mkv' || format === 'webm') return false;
+  if (/\.(?:mp4|m4v|mov|mkv|webm)(?:[?#]|$)/i.test(request.url)) return false;
+  return format === 'hls' || /\.m3u8(?:[?#]|$)/i.test(request.url);
 }
 
 function knownDuration(duration: number): number | null {
