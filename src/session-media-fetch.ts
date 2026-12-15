@@ -23,6 +23,11 @@ export function checkedMediaDelivery(value: string): URL {
   return url;
 }
 
+/** Gateway deliveries live under a `/media/` path; direct media does not. */
+export function isGatewayMediaDelivery(delivery: URL): boolean {
+  return /(?:^|\/)media\//.test(delivery.pathname);
+}
+
 /** One delivery-origin/directory fence for files, manifests, segments and keys. */
 export function sessionMediaRequest(url: string, input: RequestInfo | URL, init?: RequestInit): Request {
   const delivery = checkedMediaDelivery(url);
@@ -39,12 +44,13 @@ export function sessionMediaRequest(url: string, input: RequestInfo | URL, init?
   // bearer, cookies, an upstream credential, or a referring page URL.
   const supplied = new Headers(init?.headers ?? inherited?.headers);
   const headers = new Headers();
-  for (const name of ['range', 'if-range', 'accept']) {
+  for (const name of ['range', 'if-range', 'accept', 'x-viptv-subtitle-position']) {
     const value = supplied.get(name);
     if (value !== null) headers.set(name, value);
   }
+  const redirect: RequestRedirect = isGatewayMediaDelivery(delivery) ? 'error' : 'follow';
   return new Request(target.href, { method, headers, signal: init?.signal ?? inherited?.signal,
-    credentials: 'omit', redirect: 'error', mode: 'cors', referrerPolicy: 'no-referrer' });
+    credentials: 'omit', redirect, mode: 'cors', referrerPolicy: 'no-referrer' });
 }
 
 const TS_PACKET = 188, TS_SYNC = 0x47, TS_RUN = 5, SNIFF_LIMIT = 64 * 1024;

@@ -1,4 +1,4 @@
-import Hls, { FetchLoader } from 'hls.js';
+import Hls, { FetchLoader, XhrLoader } from 'hls.js';
 import { hasSourceAuthorization } from './source-authorization';
 import { checkedMediaDelivery, sessionMediaRequest } from './session-media-fetch';
 import { SessionPlayer } from './session';
@@ -55,6 +55,48 @@ export interface HtmlMediaLike {
   addEventListener(type: string, listener: () => void): void;
   removeEventListener(type: string, listener: () => void): void;
   removeAttribute?(name: string): void;
+}
+
+/** Chromium 66 added the streamed fetch body hls.js' FetchLoader needs. */
+export function supportsFetchStreaming(): boolean {
+  return typeof fetch === 'function' &&
+    typeof Request !== 'undefined' &&
+    typeof ReadableStream !== 'undefined' &&
+    typeof AbortController !== 'undefined';
+}
+
+export function selectHlsLoader(
+  streaming = supportsFetchStreaming(),
+): typeof FetchLoader | typeof XhrLoader {
+  return streaming ? FetchLoader : XhrLoader;
+}
+
+/** Low-RAM Smart TV forks cannot hold a 45/75-second forward buffer. */
+export function hlsBufferLimits(lowMemory: boolean): {
+  maxBufferLength: number;
+  maxMaxBufferLength: number;
+  backBufferLength: number;
+} {
+  return lowMemory
+    ? { maxBufferLength: 20, maxMaxBufferLength: 30, backBufferLength: 15 }
+    : { maxBufferLength: 45, maxMaxBufferLength: 75, backBufferLength: 30 };
+}
+
+export function isLowMemoryTvBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /\b(?:VIZIO|SmartCast|Conjure|Web0S|webOS|Tizen)\b/i.test(navigator.userAgent ?? '');
+}
+
+export function isAutoplayBlocked(cause: unknown): boolean {
+  return cause instanceof DOMException && cause.name === 'NotAllowedError';
+}
+
+/** CORS is needed only for same-origin, gateway, or text-track deliveries. */
+export function shouldRequestAnonymousCors(url: URL, request: OpenPlayerRequest): boolean {
+  if (typeof location === 'undefined') return false;
+  const sameOrigin = url.origin === location.origin;
+  const texts = typeof request.textTrackId === 'string' || Boolean(request.preferredSubtitleLanguage);
+  return sameOrigin || url.pathname.startsWith('/media/') || texts;
 }
 
 export const VIZIO_HTML5_CAPABILITIES: PlayerCapabilities = {
@@ -135,7 +177,8 @@ export class VizioHtml5Adapter extends SessionPlayer {
 
   open(request: OpenPlayerRequest): Promise<void> {
     clearTimeout(this.subtitleTimer);
-    try { checkedMediaDelivery(request.url); }
+    let delivery: URL;
+    try { delivery = checkedMediaDelivery(request.url); }
     catch (error) { return Promise.reject(error); }
     if (hasSourceAuthorization(request.authorization)) {
       return Promise.reject(new PlayerOperationError(
@@ -168,7 +211,7 @@ export class VizioHtml5Adapter extends SessionPlayer {
     this.observedTitleDuration = null;
     this.subtitleRequest = request;
     this.media.pause();
-    this.media.crossOrigin = 'anonymous';
+    this.media.crossOrigin = shouldRequestAnonymousCors(delivery, request) ? 'anonymous' : null;
     return new Promise<void>((resolve, reject) => {
       let openingTimer: ReturnType<typeof setTimeout> | undefined;
       let targetPosition = request.startAtSeconds ?? 0;
@@ -217,6 +260,17 @@ export class VizioHtml5Adapter extends SessionPlayer {
           (cause) => {
             if (!this.isCurrent(sessionId)) return resolve();
             if (readyAttempt !== attempt) return;
+            if (isAutoplayBlocked(cause)) {
+              this.pauseRequested = true;
+              this.pendingOpen = null;
+              this.update(sessionId, {
+                state: 'paused',
+                notice: 'Select Play to enable playback.',
+                error: null,
+              });
+              resolve();
+              return;
+            }
             if (this.snapshot.state === 'error' && this.snapshot.error) {
               const failure = this.snapshot.error;
               reject(new PlayerOperationError(failure.code, failure.message, cause, failure.reason, failure.selection));
@@ -268,17 +322,14 @@ export class VizioHtml5Adapter extends SessionPlayer {
         this.update(sessionId, { diagnostics: { decision: request.deliveryDecision, engine: 'hls.js', networkTransport: 'browser-proxy', transport: 'hls' } });
         if (!Hls.isSupported()) throw new PlayerOperationError('unsupported-format', 'This browser cannot play HLS. Native HLS or MediaSource support is required.');
         const url = checkedMediaDelivery(request.url);
+        const buffers = hlsBufferLimits(isLowMemoryTvBrowser());
         const hls = new Hls({
-          // Tuned for low-CPU Smart TVs (e.g. Vizio SmartCast Chrome 85 ARMv7):
-          // offload transmuxing to a worker, avoid low-latency progressive chunk
-          // thrashing, prefetch the next fragment, and hold a 45 s forward / 30 s
-          // back buffer (~20-60 MB) with bounded timeouts and fast retries.
           enableWorker: true,
           lowLatencyMode: false,
           startFragPrefetch: true,
-          maxBufferLength: 45,
-          maxMaxBufferLength: 75,
-          backBufferLength: 30,
+          maxBufferLength: buffers.maxBufferLength,
+          maxMaxBufferLength: buffers.maxMaxBufferLength,
+          backBufferLength: buffers.backBufferLength,
           maxBufferSize: 60 * 1000 * 1000,
           maxBufferHole: 0.5,
           capLevelToPlayerSize: true,
@@ -288,7 +339,7 @@ export class VizioHtml5Adapter extends SessionPlayer {
           levelLoadingRetryDelay: 500,
           fragLoadingTimeOut: 20000,
           fragLoadingRetryDelay: 500,
-          loader: FetchLoader,
+          loader: selectHlsLoader(),
           fetchSetup: (context, init) => sessionMediaRequest(url.href, context.url, init),
         });
         this.hls = hls;
@@ -429,6 +480,17 @@ export class VizioHtml5Adapter extends SessionPlayer {
       this.update(sessionId, { state: 'playing', error: null });
     } catch (cause) {
       if (!this.isCurrent(sessionId) || control !== this.controlGeneration) return;
+      if (isAutoplayBlocked(cause)) {
+        this.pauseRequested = true;
+        this.stopMediaObservation();
+        this.clearFirstFrameWatchdog();
+        this.update(sessionId, {
+          state: 'paused',
+          notice: 'Select Play to enable playback.',
+          error: null,
+        });
+        return;
+      }
       const error = mediaFailure(cause);
       this.fail(sessionId, error.toFailure());
       throw error;
@@ -563,7 +625,9 @@ export class VizioHtml5Adapter extends SessionPlayer {
     const generation = this.frameObservationGeneration;
     const frame = (_now: number, metadata: { mediaTime: number; presentedFrames: number }) => {
       if (!this.isCurrent(sessionId) || generation !== this.frameObservationGeneration) return;
+      const previous = this.presentedFrame;
       this.presentedFrame = { position: metadata.mediaTime, count: metadata.presentedFrames };
+      if (!previous || metadata.presentedFrames > previous.count) this.frameProgressVerified = true;
       this.clearFirstFrameWatchdog();
       this.frameCallback = this.media.requestVideoFrameCallback!(frame);
     };
@@ -590,12 +654,10 @@ export class VizioHtml5Adapter extends SessionPlayer {
     }
     const advancing = this.lastMediaPosition !== undefined && position > this.lastMediaPosition;
     this.lastMediaPosition = position;
-    if (this.options.unreliableFrameReporting && !this.frameProgressVerified) {
+    if (!this.frameProgressVerified) {
       const at = performance.now(), start = this.frameProgressStart;
       const elapsed = start ? (at - start.at) / 1000 : 0;
       const delta = start ? position - start.position : 0;
-      // A clock jump alone is not playback. Require elapsed wall time and a
-      // plausible forward clock; explicit seeks reset this window separately.
       if (!start || delta < 0 || delta > Math.max(2, elapsed * 4))
         this.frameProgressStart = { position, at };
       else if (elapsed >= 0.5 && delta >= 0.5)
@@ -616,6 +678,7 @@ export class VizioHtml5Adapter extends SessionPlayer {
       } else if (count > previous.count) {
         this.frameObservation = { count, at, position };
         this.videoFrameProgress = 'advancing';
+        this.frameProgressVerified = true;
       } else if (at - previous.at >= 2000 && position - previous.position >= 1) {
         this.videoFrameProgress = 'stalled';
       }
@@ -634,8 +697,14 @@ export class VizioHtml5Adapter extends SessionPlayer {
   private hasVideoFrame(): boolean {
     const quality = this.media.getVideoPlaybackQuality?.();
     const frames = quality ? Math.max(0, quality.totalVideoFrames - (quality.droppedVideoFrames ?? 0)) : undefined;
-    return this.presentedFrame !== undefined || ((this.media.videoWidth ?? 0) > 0 && (frames === undefined || frames > 0)) ||
-      (this.options.unreliableFrameReporting === true && this.frameProgressVerified);
+    if (this.presentedFrame !== undefined) return true;
+    const dimensionsPresent = (this.media.videoWidth ?? 0) > 0 && (this.media.readyState ?? 0) >= 2;
+    if (dimensionsPresent && (frames === undefined || frames > 0)) return true;
+    // Hardware overlay planes can report zero decoded frames while the clock advances.
+    return (
+      (dimensionsPresent && this.frameProgressVerified && !this.media.paused) ||
+      (this.options.unreliableFrameReporting === true && this.frameProgressVerified)
+    );
   }
   private watchFirstFrame(sessionId: number): void {
     if (!this.expectedVideo || this.pauseRequested || this.media.videoWidth === undefined || this.hasVideoFrame() || this.firstFrameTimer) return;
