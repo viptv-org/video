@@ -22,7 +22,7 @@ function restoreBrowser() {
 }
 
 const hls = vi.hoisted(() => ({ supported: true, instances: [] as Array<{ config: Record<string, unknown> & { fetchSetup: (context: { url: string }, init?: RequestInit) => Request }; destroy: ReturnType<typeof vi.fn>; loadSource: ReturnType<typeof vi.fn>; listeners: Record<string, (event: string, data: { fatal: boolean; type: string; details?: string; frag?: { type?: string }; response?: { code: number } }) => void> }> }));
-vi.mock('hls.js', () => ({ FetchLoader: class {}, default: class {
+vi.mock('hls.js', () => ({ FetchLoader: class FetchLoader {}, XhrLoader: class XhrLoader {}, default: class {
   static isSupported = () => hls.supported;
   static Events = { ERROR: 'error', LEVEL_UPDATED: 'levelUpdated', FRAG_LOADED: 'fragLoaded' };
   static ErrorTypes = { NETWORK_ERROR: 'network' };
@@ -155,7 +155,7 @@ describe('HTML HLS delivery', () => {
       expect(hls.instances).toHaveLength(1);
     } finally { await player.dispose();vi.useRealTimers(); }
   });
-  it('prefers hls.js over bogus native HLS hints on Vizio/Chromium Smart TVs and tunes hls.js for low-CPU TVs', async () => {
+  it('prefers hls.js over bogus native HLS hints on Vizio/Chromium Smart TVs and uses low-memory buffers', async () => {
     setBrowser(
       'Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.121 Safari/537.36 VIZIO/1.0 SmartCast',
       'Google Inc.',
@@ -171,9 +171,9 @@ describe('HTML HLS delivery', () => {
       enableWorker: true,
       lowLatencyMode: false,
       startFragPrefetch: true,
-      maxBufferLength: 45,
-      maxMaxBufferLength: 75,
-      backBufferLength: 30,
+      maxBufferLength: 20,
+      maxMaxBufferLength: 30,
+      backBufferLength: 15,
       maxBufferSize: 60 * 1000 * 1000,
       maxBufferHole: 0.5,
       capLevelToPlayerSize: true,
@@ -183,6 +183,19 @@ describe('HTML HLS delivery', () => {
       levelLoadingRetryDelay: 500,
       fragLoadingTimeOut: 20000,
       fragLoadingRetryDelay: 500,
+    });
+    await player.dispose();
+  });
+  it('keeps the desktop hls.js buffer budget on non-Smart-TV browsers', async () => {
+    setBrowser('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36', 'Google Inc.');
+    const media = new Media();
+    const player = new VizioHtml5Adapter(media);
+    const opening = player.open({ url: url(), kind: 'vod', paused: true });
+    media.emit('loadedmetadata'); await opening;
+    expect(hls.instances[0].config).toMatchObject({
+      maxBufferLength: 45,
+      maxMaxBufferLength: 75,
+      backBufferLength: 30,
     });
     await player.dispose();
   });

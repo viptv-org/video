@@ -197,8 +197,10 @@ track files) goes through `sessionMediaRequest`/`sessionMediaFetch`:
   an HTTPS page (Tauri excepted);
 - nested resources must share the delivery's origin and directory prefix, and
   encoded `/`, `\` or `%` in the path is refused;
-- only `GET`/`HEAD`; only `Range`, `If-Range` and `Accept` are forwarded;
-  credentials are omitted, redirects are errors, no referrer is sent;
+- only `GET`/`HEAD`; only `Range`, `If-Range`, `Accept` and
+  `X-VIPTV-Subtitle-Position` are forwarded; credentials are omitted, redirects
+  are errors for gateway `/media/` deliveries and followed for direct media, no
+  referrer is sent;
 - 401/403 → `authorization-failed`, 410 → `expired-source`, 406 →
   `unsupported-format` (`container`), other non-2xx except 416 and network
   errors → `connection-failed`. Inside Tauri requests use
