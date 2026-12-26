@@ -88,16 +88,16 @@ export class SubtitleSyncView {
     if (this.pending) {
       if (this.pendingAtSeconds === undefined || (this.lastTitleSeconds !== undefined && titleSeconds < this.lastTitleSeconds)) this.pendingAtSeconds = titleSeconds;
       if ((!result.deferred && result.texts.length === 0) || titleSeconds - this.pendingAtSeconds >= MAX_SWAP_WAIT_SECONDS) {
-        this.record = this.pending; this.pending = undefined; this.pendingAtSeconds = undefined;
-        result = this.lookup(this.subtitleTime(titleSeconds));
+        result = this.lookup(this.subtitleTime(titleSeconds, this.pending));
+        if (!result.deferred) { this.record = this.pending; this.pending = undefined; this.pendingAtSeconds = undefined; }
       }
     }
     this.lastTitleSeconds = titleSeconds;
     if (!result.deferred) this.effectiveDelaySeconds = titleSeconds - this.subtitleTime(titleSeconds);
     return result;
   }
-  private subtitleTime(titleSeconds: number): number {
-    const c = this.record?.correction;
+  private subtitleTime(titleSeconds: number, record = this.record): number {
+    const c = record?.correction;
     return c ? c.anchorUs / 1e6 + (titleSeconds - c.anchorUs / 1e6 - c.offsetUs / 1e6 - this.manualSeconds) / c.scale : titleSeconds - this.manualSeconds;
   }
   private lookup(time: number): SubtitleWindow {

@@ -112,3 +112,15 @@ it('reports a received correction as pending until the cue projection uses it', 
   expect(Object.isFrozen(applied.active)).toBe(true);
   expect(Object.isFrozen(applied.active.correction)).toBe(true);
 });
+
+it('keeps a correction pending when its projected window exceeds rendering bounds', () => {
+  const view = new SubtitleSyncView(Array.from({ length: 33 }, () => ({ start: 1, end: 2, text: 'dense' })), 'generation', 'hash');
+  view.at(0, 0);
+  view.accept(fixed(1, 2));
+  expect(view.at(3.5, 0)).toEqual({ texts: [], deferred: true });
+  expect(view.snapshot().active.revision).toBeNull();
+  expect(view.snapshot().pending?.revision).toBe(1);
+  expect(view.snapshot().effectiveDelaySeconds).toBe(0);
+  expect(view.at(4, 0)).toEqual({ texts: [], deferred: false });
+  expect(view.snapshot().active.revision).toBe(1);
+});
