@@ -151,3 +151,24 @@ it('keeps the last applied mapping when the renderer rejects a projection', () =
   expect(view.at(25.5, 0, () => true).texts).toEqual(['22']);
   expect(view.snapshot()).toMatchObject({ active: { revision: 2 }, applicationFailed: false });
 });
+
+it('reports the acknowledged manual delay and affine correction at the last rendered playhead', () => {
+  const view = new SubtitleSyncView([{ start: 650, end: 651, text: 'dialogue' }], 'generation', 'hash');
+  expect(view.snapshot().effectiveDelaySeconds).toBeNull();
+  view.accept(record());
+  view.at(580, 60);
+  expect(view.at(592.05, 60).texts).toEqual(['dialogue']);
+  expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(2.05, 8);
+  view.manualDelay(-0.1);
+  expect(view.snapshot()).toMatchObject({
+    active: { revision: 1, manualSeconds: 0 },
+    pending: { revision: 1, manualSeconds: -0.1 },
+    automaticPaused: true,
+  });
+  expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(2.05, 8);
+  expect(view.at(591.95, 60).texts).toEqual(['dialogue']);
+  expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(1.95, 8);
+  view.at(100, 602.0);
+  expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(2, 8);
+  expect(view.snapshot()).toMatchObject({ active: { manualSeconds: -0.1 }, pending: null });
+});
