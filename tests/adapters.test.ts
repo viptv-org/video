@@ -1,8 +1,14 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 
+import type { OpenPlayerRequest } from '../src';
 import { TizenAvplayAdapter } from '../src/tizen-avplay';
 import type { AvplayListener, AvplayTrackInfo } from '../src/tizen-avplay';
 import { VizioHtml5Adapter } from '../src/vizio-html5';
+
+it('allows native hosts to declare video-only input while keeping audio expectation optional', () => {
+  expectTypeOf<OpenPlayerRequest['expectedAudio']>().toEqualTypeOf<boolean | undefined>();
+  expectTypeOf<{ url: string; kind: 'vod' }>().toMatchTypeOf<OpenPlayerRequest>();
+});
 
 class FakeAvplay {
   listener: AvplayListener = {};

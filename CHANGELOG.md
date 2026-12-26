@@ -5,6 +5,10 @@ Release numbering follows the
 
 ## Unreleased
 
+- Expose pending and projected subtitle timing, renderer acknowledgement,
+  effective delay, and controls for manual gestures, Auto, Reset and Undo.
+- Allow native playback hosts to declare video-only input with
+  `OpenPlayerRequest.expectedAudio: false`.
 - Preserve explicit gateway cut clocks and original MP4 seek positions:
   `PlaybackSessionView.timelineOffsetSeconds` carries an original-media clock a
   gateway cut already applied, so a managed HLS delivery opens at decoder
