@@ -11,6 +11,7 @@ export interface SubtitleSyncSnapshot {
   readonly active: SubtitleSyncTiming;
   readonly pending: SubtitleSyncTiming | null;
   readonly effectiveDelaySeconds: number | null;
+  readonly rendererAcknowledged: boolean;
   readonly automaticPaused: boolean;
   readonly applicationFailed: boolean;
   readonly canUndo: boolean;
@@ -27,7 +28,7 @@ export interface SubtitleSyncRecord {
   revision: number;
   state: 'observing' | 'accepted' | 'ambiguous' | 'unavailable';
   manual: boolean;
-  correction: { anchorUs: number; offsetUs: number; scale: number } | null;
+  correction: SubtitleSyncCorrection | null;
   reason?: string | null;
   evidence?: Record<string, unknown> | null;
 }
@@ -37,7 +38,10 @@ interface UndoPoint {
   readonly automaticPaused: boolean;
 }
 interface AutomaticRequest { readonly kind: 'automatic'; readonly timing: SubtitleSyncTiming; }
-type ActionRequest = UndoPoint & { readonly kind: 'gesture' | 'undo'; readonly before: UndoPoint };
+type ActionRequest = UndoPoint & (
+  | { readonly kind: 'gesture'; readonly before: UndoPoint }
+  | { readonly kind: 'undo' }
+);
 type TimingRequest = AutomaticRequest | ActionRequest;
 const MAX_CUES = 4096;
 const MAX_ACTIVE = 32;
@@ -66,6 +70,8 @@ export class SubtitleSyncView {
   private pendingAtSeconds?: number;
   private lastTitleSeconds?: number;
   private effectiveDelaySeconds: number | null = null;
+  private rendererAcknowledged = false;
+  private presenting = false;
 
   constructor(cues: readonly CaptionCue[], private readonly generation: string, private readonly subtitleHash: string) {
     if (cues.length > MAX_CUES || cues.some(c => !Number.isFinite(c.start) || !Number.isFinite(c.end) || c.end <= c.start || c.text.length > 4096) || cues.some((c, i) => i > 0 && c.start < cues[i - 1].start)) throw new Error('Subtitle window exceeds its supported bounds.');
@@ -133,7 +139,7 @@ export class SubtitleSyncView {
     this.endGesture();
     this.restartObservation();
     this.frozen = point.automaticPaused;
-    this.pendingAction = { kind: 'undo', ...point, before: this.appliedPoint() };
+    this.pendingAction = { kind: 'undo', ...point };
     this.rejected = undefined;
     return true;
   }
@@ -154,6 +160,7 @@ export class SubtitleSyncView {
     this.clearPendingAutomatic();
   }
   resume(): void {
+    if (this.disposed) return;
     this.frozen = false;
     this.appliedAutomaticPaused = false;
   }
@@ -164,6 +171,7 @@ export class SubtitleSyncView {
       this.pendingAutomatic = this.rejected;
       this.pendingAtSeconds = this.lastTitleSeconds;
     } else {
+      this.restartObservation();
       this.frozen = this.rejected.automaticPaused;
       this.pendingAction = this.rejected;
     }
@@ -175,6 +183,7 @@ export class SubtitleSyncView {
       active: this.active,
       pending: this.pendingAction?.timing ?? this.pendingAutomatic?.timing ?? null,
       effectiveDelaySeconds: this.effectiveDelaySeconds,
+      rendererAcknowledged: this.rendererAcknowledged,
       automaticPaused: this.frozen,
       applicationFailed: this.rejected !== undefined,
       canUndo: this.undoTarget() !== undefined,
@@ -184,51 +193,75 @@ export class SubtitleSyncView {
   }
   at(playerSeconds: number, originSeconds: number, present?: (window: SubtitleWindow) => boolean | void): SubtitleWindow {
     const titleSeconds = playerSeconds + originSeconds;
-    if (this.disposed || !Number.isFinite(playerSeconds) || !Number.isFinite(originSeconds) || !Number.isFinite(titleSeconds)) return DEFERRED_WINDOW;
+    if (this.disposed || this.presenting || !Number.isFinite(playerSeconds) || !Number.isFinite(originSeconds) || !Number.isFinite(titleSeconds)) return DEFERRED_WINDOW;
     let timing = this.active;
     let subtitleSeconds = this.subtitleTime(titleSeconds, timing);
     let result = this.lookup(subtitleSeconds);
-    const action = this.pendingAction;
     const automatic = this.pendingAutomatic;
-    let candidate: TimingRequest | undefined = action;
-    if (!action && automatic) {
+    let candidate: TimingRequest | undefined = this.pendingAction;
+    let deadlineReached = false;
+    if (!candidate && automatic) {
       if (this.pendingAtSeconds === undefined || (this.lastTitleSeconds !== undefined && titleSeconds < this.lastTitleSeconds)) this.pendingAtSeconds = titleSeconds;
-      if ((!result.deferred && result.texts.length === 0) || titleSeconds - this.pendingAtSeconds >= MAX_SWAP_WAIT_SECONDS) candidate = automatic;
+      deadlineReached = titleSeconds - this.pendingAtSeconds >= MAX_SWAP_WAIT_SECONDS;
+      if (deadlineReached || (!result.deferred && result.texts.length === 0)) candidate = automatic;
     }
     if (candidate) {
-      timing = candidate.timing;
-      subtitleSeconds = this.subtitleTime(titleSeconds, timing);
-      result = this.lookup(subtitleSeconds);
+      const candidateTime = this.subtitleTime(titleSeconds, candidate.timing);
+      const candidateWindow = this.lookup(candidateTime);
+      if (candidateWindow.deferred || !Number.isFinite(candidateTime)) {
+        if (candidate.kind !== 'automatic' || deadlineReached) this.reject(candidate);
+        candidate = undefined;
+      } else {
+        timing = candidate.timing;
+        subtitleSeconds = candidateTime;
+        result = candidateWindow;
+      }
     }
     this.lastTitleSeconds = titleSeconds;
     const correction = timing.correction;
     const alignment = (correction ? correction.offsetUs / 1e6 + (correction.scale - 1) * (subtitleSeconds - correction.anchorUs / 1e6) : 0) + timing.manualSeconds;
     if (result.deferred || !Number.isFinite(alignment)) return DEFERRED_WINDOW;
+    const action = this.pendingAction;
     let presented = false;
+    this.presenting = true;
     try {
       const acknowledgement = present?.(result);
       presented = acknowledgement === true || acknowledgement === undefined;
-    } catch {}
+    } catch {
+      presented = false;
+    } finally {
+      this.presenting = false;
+    }
     if (this.disposed || action !== this.pendingAction || (candidate?.kind === 'automatic' && automatic !== this.pendingAutomatic)) return DEFERRED_WINDOW;
     if (candidate) {
-      if (candidate.kind === 'automatic') this.clearPendingAutomatic();
-      else this.pendingAction = undefined;
-      if (presented) {
-        this.active = timing;
-        if (candidate.kind === 'automatic') this.observationState = 'accepted';
-        else {
-          this.appliedAutomaticPaused = this.frozen;
-          this.undoPoint = candidate.kind === 'gesture' ? candidate.before : undefined;
-        }
-      } else {
-        this.rejected = candidate;
-        this.frozen = this.appliedAutomaticPaused;
-        if (candidate.kind !== 'automatic') this.restartObservation();
-      }
+      if (presented) this.acknowledge(candidate);
+      else this.reject(candidate);
     }
     if (!presented) return DEFERRED_WINDOW;
     this.effectiveDelaySeconds = alignment === 0 ? 0 : alignment;
+    this.rendererAcknowledged = present !== undefined;
     return result;
+  }
+  private acknowledge(candidate: TimingRequest): void {
+    this.active = candidate.timing;
+    if (candidate.kind === 'automatic') {
+      this.clearPendingAutomatic();
+      this.observationState = 'accepted';
+    } else {
+      this.pendingAction = undefined;
+      this.appliedAutomaticPaused = this.frozen;
+      this.undoPoint = candidate.kind === 'gesture' ? candidate.before : undefined;
+    }
+  }
+  private reject(candidate: TimingRequest): void {
+    this.rejected = candidate;
+    if (candidate.kind === 'automatic') {
+      this.clearPendingAutomatic();
+    } else {
+      this.pendingAction = undefined;
+      this.frozen = this.appliedAutomaticPaused;
+      this.restartObservation();
+    }
   }
   private subtitleTime(titleSeconds: number, timing: SubtitleSyncTiming): number {
     const c = timing.correction;

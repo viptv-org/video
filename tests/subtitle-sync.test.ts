@@ -117,12 +117,26 @@ it('keeps a correction pending when its projected window exceeds rendering bound
   const view = new SubtitleSyncView(Array.from({ length: 33 }, () => ({ start: 1, end: 2, text: 'dense' })), 'generation', 'hash');
   view.at(0, 0);
   view.accept(fixed(1, 2));
-  expect(view.at(3.5, 0)).toEqual({ texts: [], deferred: true });
+  expect(view.at(3.5, 0)).toEqual({ texts: [], deferred: false });
   expect(view.snapshot().active.revision).toBeNull();
   expect(view.snapshot().pending?.revision).toBe(1);
   expect(view.snapshot().effectiveDelaySeconds).toBe(0);
   expect(view.at(4, 0)).toEqual({ texts: [], deferred: false });
   expect(view.snapshot().active.revision).toBe(1);
+});
+
+it('retires a dense correction at its deadline and presents the still-valid mapping', () => {
+  const cues = Array.from({ length: 33 }, () => ({ start: 1, end: 10, text: 'dense' }));
+  const view = new SubtitleSyncView([...cues, { start: 11, end: 12, text: 'valid' }], 'generation', 'hash');
+  view.at(0, 0);
+  view.accept(fixed(1, 5));
+  expect(view.at(11, 0, () => true).texts).toEqual(['valid']);
+  expect(view.snapshot()).toMatchObject({
+    active: { revision: null },
+    pending: null,
+    effectiveDelaySeconds: 0,
+    applicationFailed: true,
+  });
 });
 
 it('keeps the last applied mapping when the renderer rejects a projection', () => {
@@ -253,4 +267,57 @@ it('distinguishes original zero, observing, and an acknowledged zero correction'
   expect(view.accept({ ...fixed(4), state: 'ambiguous', correction: null })).toBe(false);
   view.at(25.5, 0);
   expect(view.snapshot()).toMatchObject({ observationState: 'ambiguous', active: { revision: 2 }, pending: null });
+});
+
+it('retains the applied mapping and undo history when a manual projection throws', () => {
+  const view = continuous();
+  view.at(10.5, 0);
+  view.manualDelay(-0.1);
+  const generation = view.snapshot().observationGeneration;
+  expect(view.at(10.5, 0, () => { throw new Error('Presentation failed'); }).deferred).toBe(true);
+  expect(view.snapshot()).toMatchObject({
+    active: { manualSeconds: 0 },
+    pending: null,
+    effectiveDelaySeconds: 0,
+    automaticPaused: false,
+    applicationFailed: true,
+    canUndo: false,
+  });
+  expect(view.accept(fixed(1), generation)).toBe(false);
+  const interimGeneration = view.snapshot().observationGeneration;
+  expect(view.accept(fixed(1), interimGeneration)).toBe(true);
+  expect(view.retry()).toBe(true);
+  view.at(10.5, 0);
+  expect(view.accept(fixed(2), interimGeneration)).toBe(false);
+  view.at(20.5, 0);
+  expect(view.snapshot()).toMatchObject({ effectiveDelaySeconds: -0.1, canUndo: true, applicationFailed: false });
+});
+
+it('marks projection-only reads separately from renderer-acknowledged timing', () => {
+  const view = continuous();
+  expect(view.at(10.5, 0).texts).toEqual(['10']);
+  expect(view.snapshot().rendererAcknowledged).toBe(false);
+  view.at(10.5, 0, () => true);
+  expect(view.snapshot().rendererAcknowledged).toBe(true);
+  view.accept(fixed());
+  view.at(15.5, 0);
+  expect(view.snapshot()).toMatchObject({ active: { revision: 1 }, rendererAcknowledged: false });
+});
+
+it('does not acknowledge a projection superseded during the renderer callback', () => {
+  const view = continuous();
+  view.at(10.5, 0);
+  view.accept(fixed());
+  expect(view.at(15.5, 0, () => {
+    view.manualDelay(-0.1);
+    return true;
+  }).deferred).toBe(true);
+  expect(view.snapshot()).toMatchObject({
+    active: { revision: null },
+    pending: { revision: null, manualSeconds: -0.1 },
+    automaticPaused: true,
+    effectiveDelaySeconds: 0,
+  });
+  view.at(15.5, 0);
+  expect(view.snapshot().effectiveDelaySeconds).toBe(-0.1);
 });
