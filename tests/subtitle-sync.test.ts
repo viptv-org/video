@@ -200,3 +200,38 @@ it('groups a held manual adjustment into one undo and fences its unapplied last 
   });
   expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(0.4, 8);
 });
+
+it('resets and undoes only through projection and fences obsolete observation generations', () => {
+  const view = continuous();
+  const first = view.snapshot().observationGeneration;
+  view.at(10.5, 0);
+  view.accept(fixed(1, 0.4), first);
+  view.at(15.5, 0);
+  view.manualDelay(-0.1);
+  view.at(15.5, 0);
+  view.reset(false);
+  const resetGeneration = view.snapshot().observationGeneration;
+  expect(resetGeneration).not.toBe(first);
+  expect(view.accept(fixed(99), first)).toBe(false);
+  expect(view.snapshot()).toMatchObject({
+    active: { revision: 1, manualSeconds: -0.1 },
+    pending: { revision: null, manualSeconds: 0 },
+    automaticPaused: true,
+  });
+  view.at(15.5, 0);
+  expect(view.snapshot().effectiveDelaySeconds).toBe(0);
+  expect(view.undo()).toBe(true);
+  expect(view.snapshot().observationGeneration).not.toBe(resetGeneration);
+  view.at(15.5, 0);
+  expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(0.3, 8);
+  expect(view.snapshot().automaticPaused).toBe(true);
+  view.auto();
+  const autoGeneration = view.snapshot().observationGeneration;
+  expect(view.accept(fixed(2, 0.5), autoGeneration)).toBe(true);
+  expect(view.accept(fixed(3), resetGeneration)).toBe(false);
+  expect(view.snapshot().automaticPaused).toBe(false);
+  view.at(15.5, 0);
+  expect(view.snapshot()).toMatchObject({ active: { revision: null }, pending: { revision: 2 }, effectiveDelaySeconds: 0 });
+  view.at(20.5, 0);
+  expect(view.snapshot()).toMatchObject({ active: { revision: 2 }, effectiveDelaySeconds: 0.5, canUndo: true });
+});
