@@ -124,3 +124,30 @@ it('keeps a correction pending when its projected window exceeds rendering bound
   expect(view.at(4, 0)).toEqual({ texts: [], deferred: false });
   expect(view.snapshot().active.revision).toBe(1);
 });
+
+it('keeps the last applied mapping when the renderer rejects a projection', () => {
+  const view = continuous();
+  view.at(10.5, 0);
+  view.accept(fixed(1, 2));
+  view.at(15.5, 0);
+  view.accept(fixed(2, 3));
+  let presentedTexts: readonly string[] | undefined;
+  let revisionAtPresentation: number | null | undefined;
+  expect(view.at(20.5, 0, window => {
+    presentedTexts = window.texts;
+    revisionAtPresentation = view.snapshot().active.revision;
+    return false;
+  })).toEqual({ texts: [], deferred: true });
+  expect(presentedTexts).toEqual(['17']);
+  expect(revisionAtPresentation).toBe(1);
+  expect(view.snapshot()).toMatchObject({
+    active: { revision: 1 },
+    pending: null,
+    effectiveDelaySeconds: 2,
+    applicationFailed: true,
+  });
+  expect(view.accept(fixed(2, 3))).toBe(false);
+  expect(view.retry()).toBe(true);
+  expect(view.at(25.5, 0, () => true).texts).toEqual(['22']);
+  expect(view.snapshot()).toMatchObject({ active: { revision: 2 }, applicationFailed: false });
+});

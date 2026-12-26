@@ -11,6 +11,7 @@ export interface SubtitleSyncSnapshot {
   readonly pending: SubtitleSyncTiming | null;
   readonly effectiveDelaySeconds: number | null;
   readonly automaticPaused: boolean;
+  readonly applicationFailed: boolean;
 }
 export interface SubtitleSyncRecord {
   version: 1;
@@ -31,6 +32,7 @@ const MAX_CUES = 4096;
 const MAX_ACTIVE = 32;
 const MAX_VISITS = 128;
 const MAX_SWAP_WAIT_SECONDS = 5;
+const DEFERRED_WINDOW: SubtitleWindow = Object.freeze({ texts: Object.freeze([]), deferred: true });
 const validIdentity = (value: string) => typeof value === 'string' && value.length > 0 && value.length <= 128 && !/[\u0000-\u0020\u007f]/.test(value);
 
 export class SubtitleSyncView {
@@ -43,6 +45,7 @@ export class SubtitleSyncView {
   private frozen = false;
   private disposed = false;
   private pending?: SubtitleSyncRecord;
+  private rejected?: SubtitleSyncRecord;
   private pendingAtSeconds?: number;
   private lastTitleSeconds?: number;
   private effectiveDelaySeconds: number | null = null;
@@ -62,38 +65,62 @@ export class SubtitleSyncView {
     if (record.state === 'accepted' && c === null) return false;
     this.seenRevision = record.revision;
     this.identity = { media: record.media_identity, audio: record.audio_identity };
-    if (record.manual) { this.frozen = true; this.pending = undefined; this.pendingAtSeconds = undefined; }
+    if (record.manual) { this.frozen = true; this.pending = undefined; this.rejected = undefined; this.pendingAtSeconds = undefined; }
     if (this.frozen || record.state !== 'accepted' || !c) return false;
     if (!this.pending) this.pendingAtSeconds = this.lastTitleSeconds;
     this.pending = { ...record, correction: { ...c } };
+    this.rejected = undefined;
     return true;
   }
   manualDelay(seconds: number): void {
     if (!Number.isFinite(seconds) || Math.abs(seconds) > 120) throw new Error('Invalid subtitle delay.');
-    this.manualSeconds = seconds; this.frozen = true; this.pending = undefined; this.pendingAtSeconds = undefined;
+    this.manualSeconds = seconds; this.frozen = true; this.pending = undefined; this.rejected = undefined; this.pendingAtSeconds = undefined;
   }
   resume(): void { this.frozen = false; }
+  retry(): boolean {
+    if (this.disposed || !this.rejected || this.frozen || this.rejected.revision !== this.seenRevision) return false;
+    this.pending = this.rejected;
+    this.rejected = undefined;
+    this.pendingAtSeconds = this.lastTitleSeconds;
+    return true;
+  }
   snapshot(): SubtitleSyncSnapshot {
     const timing = (record?: SubtitleSyncRecord): SubtitleSyncTiming => Object.freeze({
       revision: record?.revision ?? null,
       correction: record?.correction ? Object.freeze({ ...record.correction }) : null,
       manualSeconds: this.manualSeconds,
     });
-    return Object.freeze({ active: timing(this.record), pending: this.pending ? timing(this.pending) : null, effectiveDelaySeconds: this.effectiveDelaySeconds, automaticPaused: this.frozen });
+    return Object.freeze({ active: timing(this.record), pending: this.pending ? timing(this.pending) : null, effectiveDelaySeconds: this.effectiveDelaySeconds, automaticPaused: this.frozen, applicationFailed: this.rejected !== undefined });
   }
-  at(playerSeconds: number, originSeconds: number): SubtitleWindow {
+  at(playerSeconds: number, originSeconds: number, present?: (window: SubtitleWindow) => boolean | void): SubtitleWindow {
     const titleSeconds = playerSeconds + originSeconds;
-    if (this.disposed || !Number.isFinite(playerSeconds) || !Number.isFinite(originSeconds) || !Number.isFinite(titleSeconds)) return { texts: [], deferred: true };
+    if (this.disposed || !Number.isFinite(playerSeconds) || !Number.isFinite(originSeconds) || !Number.isFinite(titleSeconds)) return DEFERRED_WINDOW;
     let result = this.lookup(this.subtitleTime(titleSeconds));
+    let candidate: SubtitleSyncRecord | undefined;
+    const pending = this.pending;
     if (this.pending) {
       if (this.pendingAtSeconds === undefined || (this.lastTitleSeconds !== undefined && titleSeconds < this.lastTitleSeconds)) this.pendingAtSeconds = titleSeconds;
       if ((!result.deferred && result.texts.length === 0) || titleSeconds - this.pendingAtSeconds >= MAX_SWAP_WAIT_SECONDS) {
-        result = this.lookup(this.subtitleTime(titleSeconds, this.pending));
-        if (!result.deferred) { this.record = this.pending; this.pending = undefined; this.pendingAtSeconds = undefined; }
+        candidate = this.pending;
+        result = this.lookup(this.subtitleTime(titleSeconds, candidate));
       }
     }
     this.lastTitleSeconds = titleSeconds;
-    if (!result.deferred) this.effectiveDelaySeconds = titleSeconds - this.subtitleTime(titleSeconds);
+    if (result.deferred) return result;
+    let presented = false;
+    try {
+      const acknowledgement = present?.(result);
+      presented = acknowledgement === true || acknowledgement === undefined;
+    } catch {}
+    if (this.disposed || pending !== this.pending) return DEFERRED_WINDOW;
+    if (candidate) {
+      this.pending = undefined;
+      this.pendingAtSeconds = undefined;
+      if (presented) this.record = candidate;
+      else this.rejected = candidate;
+    }
+    if (!presented) return DEFERRED_WINDOW;
+    this.effectiveDelaySeconds = titleSeconds - this.subtitleTime(titleSeconds);
     return result;
   }
   private subtitleTime(titleSeconds: number, record = this.record): number {
@@ -106,11 +133,11 @@ export class SubtitleSyncView {
     const texts: string[] = [];
     let visits = 0;
     for (let index = lo - 1; index >= 0 && this.prefixEnd[index] > time; index--) {
-      if (++visits > MAX_VISITS) return { texts: [], deferred: true };
+      if (++visits > MAX_VISITS) return DEFERRED_WINDOW;
       const cue = this.cues[index];
-      if (time < cue.end) { texts.push(cue.text); if (texts.length > MAX_ACTIVE) return { texts: [], deferred: true }; }
+      if (time < cue.end) { texts.push(cue.text); if (texts.length > MAX_ACTIVE) return DEFERRED_WINDOW; }
     }
     return { texts: texts.reverse(), deferred: false };
   }
-  dispose(): void { this.disposed = true; this.pending = undefined; this.pendingAtSeconds = undefined; }
+  dispose(): void { this.disposed = true; this.pending = undefined; this.rejected = undefined; this.pendingAtSeconds = undefined; }
 }
