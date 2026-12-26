@@ -172,3 +172,31 @@ it('reports the acknowledged manual delay and affine correction at the last rend
   expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(2, 8);
   expect(view.snapshot()).toMatchObject({ active: { manualSeconds: -0.1 }, pending: null });
 });
+
+it('groups a held manual adjustment into one undo and fences its unapplied last tick', () => {
+  const view = continuous();
+  view.accept(fixed(1, 0.4));
+  view.at(10.5, 0);
+  view.at(15.5, 0);
+  expect(view.snapshot().canUndo).toBe(false);
+  view.beginGesture();
+  view.manualDelay(-0.1);
+  view.at(15.5, 0);
+  view.manualDelay(-0.2);
+  view.manualDelay(-0.3);
+  view.endGesture();
+  expect(view.snapshot().pending?.manualSeconds).toBe(-0.3);
+  expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(0.3, 8);
+  expect(view.undo()).toBe(true);
+  expect(view.snapshot().canUndo).toBe(false);
+  expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(0.3, 8);
+  expect(view.undo()).toBe(false);
+  view.at(15.5, 0);
+  expect(view.snapshot()).toMatchObject({
+    active: { revision: 1, manualSeconds: 0 },
+    automaticPaused: false,
+    canUndo: false,
+    pending: null,
+  });
+  expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(0.4, 8);
+});
