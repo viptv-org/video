@@ -235,3 +235,22 @@ it('resets and undoes only through projection and fences obsolete observation ge
   view.at(20.5, 0);
   expect(view.snapshot()).toMatchObject({ active: { revision: 2 }, effectiveDelaySeconds: 0.5, canUndo: true });
 });
+
+it('distinguishes original zero, observing, and an acknowledged zero correction', () => {
+  const view = continuous();
+  view.at(10.5, 0, () => false);
+  expect(view.snapshot()).toMatchObject({ observationState: 'idle', effectiveDelaySeconds: null });
+  view.at(10.5, 0);
+  expect(view.snapshot()).toMatchObject({ observationState: 'idle', active: { revision: null }, effectiveDelaySeconds: 0 });
+  expect(view.accept({ ...fixed(1), state: 'observing', correction: null })).toBe(false);
+  expect(view.snapshot().observationState).toBe('observing');
+  expect(view.accept({ ...fixed(99), algorithm_version: 'invalid' })).toBe(false);
+  expect(view.accept(fixed(2, 0))).toBe(true);
+  expect(view.snapshot()).toMatchObject({ observationState: 'observing', pending: { revision: 2 } });
+  view.at(15.5, 0);
+  expect(view.snapshot()).toMatchObject({ observationState: 'accepted', active: { revision: 2 }, effectiveDelaySeconds: 0 });
+  expect(view.accept(fixed(3, 1))).toBe(true);
+  expect(view.accept({ ...fixed(4), state: 'ambiguous', correction: null })).toBe(false);
+  view.at(25.5, 0);
+  expect(view.snapshot()).toMatchObject({ observationState: 'ambiguous', active: { revision: 2 }, pending: null });
+});
