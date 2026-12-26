@@ -1,5 +1,17 @@
 import type { CaptionCue } from './captions';
 
+export interface SubtitleSyncCorrection { readonly anchorUs: number; readonly offsetUs: number; readonly scale: number; }
+export interface SubtitleSyncTiming {
+  readonly revision: number | null;
+  readonly correction: SubtitleSyncCorrection | null;
+  readonly manualSeconds: number;
+}
+export interface SubtitleSyncSnapshot {
+  readonly active: SubtitleSyncTiming;
+  readonly pending: SubtitleSyncTiming | null;
+  readonly effectiveDelaySeconds: number | null;
+  readonly automaticPaused: boolean;
+}
 export interface SubtitleSyncRecord {
   version: 1;
   playback_generation: string;
@@ -33,6 +45,7 @@ export class SubtitleSyncView {
   private pending?: SubtitleSyncRecord;
   private pendingAtSeconds?: number;
   private lastTitleSeconds?: number;
+  private effectiveDelaySeconds: number | null = null;
 
   constructor(cues: readonly CaptionCue[], private readonly generation: string, private readonly subtitleHash: string) {
     if (cues.length > MAX_CUES || cues.some(c => !Number.isFinite(c.start) || !Number.isFinite(c.end) || c.end <= c.start || c.text.length > 4096) || cues.some((c, i) => i > 0 && c.start < cues[i - 1].start)) throw new Error('Subtitle window exceeds its supported bounds.');
@@ -60,6 +73,14 @@ export class SubtitleSyncView {
     this.manualSeconds = seconds; this.frozen = true; this.pending = undefined; this.pendingAtSeconds = undefined;
   }
   resume(): void { this.frozen = false; }
+  snapshot(): SubtitleSyncSnapshot {
+    const timing = (record?: SubtitleSyncRecord): SubtitleSyncTiming => Object.freeze({
+      revision: record?.revision ?? null,
+      correction: record?.correction ? Object.freeze({ ...record.correction }) : null,
+      manualSeconds: this.manualSeconds,
+    });
+    return Object.freeze({ active: timing(this.record), pending: this.pending ? timing(this.pending) : null, effectiveDelaySeconds: this.effectiveDelaySeconds, automaticPaused: this.frozen });
+  }
   at(playerSeconds: number, originSeconds: number): SubtitleWindow {
     const titleSeconds = playerSeconds + originSeconds;
     if (this.disposed || !Number.isFinite(playerSeconds) || !Number.isFinite(originSeconds) || !Number.isFinite(titleSeconds)) return { texts: [], deferred: true };
@@ -72,6 +93,7 @@ export class SubtitleSyncView {
       }
     }
     this.lastTitleSeconds = titleSeconds;
+    if (!result.deferred) this.effectiveDelaySeconds = titleSeconds - this.subtitleTime(titleSeconds);
     return result;
   }
   private subtitleTime(titleSeconds: number): number {

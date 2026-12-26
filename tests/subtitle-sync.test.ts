@@ -91,3 +91,24 @@ it('malformed accepted records cannot poison identity, revision or an existing p
   expect(view.accept(fixed(2, 3))).toBe(true);
   expect(view.at(15.25, 0).texts).toEqual(['12']);
 });
+
+it('reports a received correction as pending until the cue projection uses it', () => {
+  const view = new SubtitleSyncView([{ start: 0, end: 4, text: 'dialogue' }], 'generation', 'hash');
+  expect(view.at(0.5, 0).texts).toEqual(['dialogue']);
+  expect(view.accept(fixed())).toBe(true);
+  const waiting = view.snapshot();
+  expect(waiting.active.revision).toBeNull();
+  expect(waiting.pending?.revision).toBe(1);
+  expect(waiting.effectiveDelaySeconds).toBe(0);
+  expect(view.at(1, 0).texts).toEqual(['dialogue']);
+  expect(view.snapshot().active.revision).toBeNull();
+  expect(view.at(4, 0).texts).toEqual(['dialogue']);
+  const applied = view.snapshot();
+  expect(applied.active.revision).toBe(1);
+  expect(applied.pending).toBeNull();
+  expect(applied.effectiveDelaySeconds).toBe(2);
+  expect(waiting.active.revision).toBeNull();
+  expect(Object.isFrozen(applied)).toBe(true);
+  expect(Object.isFrozen(applied.active)).toBe(true);
+  expect(Object.isFrozen(applied.active.correction)).toBe(true);
+});
