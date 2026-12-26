@@ -293,6 +293,35 @@ it('retains the applied mapping and undo history when a manual projection throws
   expect(view.snapshot()).toMatchObject({ effectiveDelaySeconds: -0.1, canUndo: true, applicationFailed: false });
 });
 
+it('keeps legacy resume compatible after a projection-only dense manual request fails', () => {
+  const cues = Array.from({ length: 33 }, () => ({ start: 1, end: 2, text: 'dense' }));
+  const view = new SubtitleSyncView(cues, 'generation', 'hash');
+  view.at(4, 0);
+  const before = view.snapshot().observationGeneration;
+  view.manualDelay(2);
+  view.at(3.5, 0);
+  expect(view.snapshot().applicationFailed).toBe(true);
+  view.resume();
+  expect(view.accept(fixed(1), before)).toBe(false);
+  expect(view.accept(fixed(1))).toBe(true);
+  view.auto();
+  expect(view.accept(fixed(2))).toBe(false);
+  expect(view.accept(fixed(2), view.snapshot().observationGeneration)).toBe(true);
+});
+
+it('requires the current observation generation when a dense renderer request fails', () => {
+  const cues = Array.from({ length: 33 }, () => ({ start: 1, end: 2, text: 'dense' }));
+  const view = new SubtitleSyncView(cues, 'generation', 'hash');
+  view.at(4, 0, () => true);
+  const before = view.snapshot().observationGeneration;
+  view.manualDelay(2);
+  view.at(3.5, 0, () => true);
+  view.resume();
+  expect(view.accept(fixed(1), before)).toBe(false);
+  expect(view.accept(fixed(1))).toBe(false);
+  expect(view.accept(fixed(1), view.snapshot().observationGeneration)).toBe(true);
+});
+
 it('marks projection-only reads separately from renderer-acknowledged timing', () => {
   const view = continuous();
   expect(view.at(10.5, 0).texts).toEqual(['10']);

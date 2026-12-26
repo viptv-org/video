@@ -339,10 +339,11 @@ is pending. Successful projection commits timing and undo history.
 
 Capture `snapshot().observationGeneration` when starting an asynchronous
 observation, and pass it to `accept(record, generation)`. Auto, Reset and Undo
-advance this fence. The one-argument `accept` and `resume()` support the initial
-generation and legacy manual freeze. Each record must match the bound server
-generation, media/audio identities, subtitle hash and algorithm version and
-increase the revision for its server generation. After an explicit observation
+advance this fence. The one-argument `accept` and `resume()` support legacy
+projection-only manual adjustments, including after a rejected projection.
+Each record must match the bound server generation, media/audio identities,
+subtitle hash and algorithm version and increase the revision for its server
+generation. After an explicit observation
 restart on an established scope, `bindObservation(record, generation)` may
 adopt the first validated record from a new server generation. Use it for the
 new observation's start response, and `accept` for subsequent records.

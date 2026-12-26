@@ -64,6 +64,7 @@ export class SubtitleSyncView {
   private undoPoint?: UndoPoint;
   private disposed = false;
   private observationGeneration = 0;
+  private requiresObservationGeneration = false;
   private observationState: SubtitleSyncObservationState = 'idle';
   private canBindObservation = false;
   private pendingAction?: ActionRequest;
@@ -81,8 +82,11 @@ export class SubtitleSyncView {
     let end = -Infinity;
     this.prefixEnd = this.cues.map(c => end = Math.max(end, c.end));
   }
-  accept(record: SubtitleSyncRecord, observationGeneration = 0): boolean {
-    if (this.disposed || observationGeneration !== this.observationGeneration || record?.playback_generation !== this.playbackGeneration || !this.validRecord(record, this.seenRevision)) return false;
+  accept(record: SubtitleSyncRecord, observationGeneration?: number): boolean {
+    const matchesObservation = observationGeneration === undefined
+      ? !this.requiresObservationGeneration
+      : observationGeneration === this.observationGeneration;
+    if (this.disposed || !matchesObservation || record?.playback_generation !== this.playbackGeneration || !this.validRecord(record, this.seenRevision)) return false;
     return this.adopt(record);
   }
   bindObservation(record: SubtitleSyncRecord, observationGeneration: number): boolean {
@@ -175,8 +179,9 @@ export class SubtitleSyncView {
     this.pendingAutomatic = undefined;
     this.pendingAtSeconds = undefined;
   }
-  private restartObservation(allowBinding = false): void {
+  private restartObservation(allowBinding = false, requireGeneration = true): void {
     this.observationGeneration++;
+    this.requiresObservationGeneration ||= requireGeneration;
     this.observationState = 'idle';
     this.canBindObservation = allowBinding;
     this.clearPendingAutomatic();
@@ -231,7 +236,7 @@ export class SubtitleSyncView {
       const candidateTime = this.subtitleTime(titleSeconds, candidate.timing);
       const candidateWindow = this.lookup(candidateTime);
       if (candidateWindow.deferred || !Number.isFinite(candidateTime)) {
-        if (candidate.kind !== 'automatic' || deadlineReached) this.reject(candidate);
+        if (candidate.kind !== 'automatic' || deadlineReached) this.reject(candidate, present !== undefined);
         candidate = undefined;
       } else {
         timing = candidate.timing;
@@ -275,14 +280,14 @@ export class SubtitleSyncView {
       this.undoPoint = candidate.kind === 'gesture' ? candidate.before : undefined;
     }
   }
-  private reject(candidate: TimingRequest): void {
+  private reject(candidate: TimingRequest, requireGeneration = true): void {
     this.rejected = candidate;
     if (candidate.kind === 'automatic') {
       this.clearPendingAutomatic();
     } else {
       this.pendingAction = undefined;
       this.frozen = this.appliedAutomaticPaused;
-      this.restartObservation();
+      this.restartObservation(false, requireGeneration);
     }
   }
   private subtitleTime(titleSeconds: number, timing: SubtitleSyncTiming): number {
