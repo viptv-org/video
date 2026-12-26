@@ -73,6 +73,10 @@ This observation never seeks, restarts, changes engines or converts the source.
 The explicit unreliable-frame host option retains `media-progress` startup
 compatibility; it does not establish decoded-video presentation.
 
+Hosts can set `OpenPlayerRequest.expectedAudio` to false for intentional
+video-only playback or true when audio is expected. Omission keeps the host's
+default. The flag carries the expectation without supplying audio evidence.
+
 ### Tizen AVPlay
 
 `TizenAvplayAdapter` drives the narrow `AvplayManager` port (open, prepare,
@@ -305,15 +309,45 @@ adapter already reports title time pass origin zero. Positive offset/delay
 shows a cue later. Anchor/offset fields use safe integer microseconds; scale
 is dimensionless and independent of playback speed.
 
-Correction records require the selected playback generation, session media/audio
-identity, subtitle hash, algorithm version and increasing revision. Manual delay
-freezes automatic changes until explicit resume/reset. Pending automatic changes apply at the first observed cue gap or after at most
-five content seconds. Paused clocks do not advance the wait; backward seeks
-reanchor an unapplied wait and forward content jumps can satisfy it. Coalescing
-new accepted revisions keeps the original pending deadline. Malformed records
-are rejected before advancing identity/revision state. Lookup visits at most 128 intervals and returns at most 32
-active strings; dense windows defer. No track-wide timestamp mutation, media
-reload or backend selection occurs in this class.
+`snapshot()` returns immutable active and pending timing, including the server
+generation and revision of each automatic mapping. The signed effective delay
+combines the affine correction at the inverse-mapped playhead and the active
+manual delay. It is null before the first successful projection.
+
+Call `at(position, origin, present)` to acknowledge rendering. The synchronous
+`present(window)` callback installs the cue window and returns true or void on
+success. Returning false or throwing rejects the change and retains the last
+acknowledged timing. A host reporting applied status uses the snapshot after
+`at` returns and requires `rendererAcknowledged`. Two-argument `at` performs
+the same cue projection without renderer acknowledgement.
+
+Automatic corrections wait for a cue gap or up to five content seconds.
+Pauses do not advance that wait, backward seeks reanchor it, and forward jumps
+can satisfy it. New revisions coalesce against the same deadline. Each lookup
+visits at most 128 intervals and returns at most 32 active strings. A dense
+candidate keeps the previous timing in use and fails at the deadline if it
+still exceeds those bounds.
+
+`manualDelay(seconds)` requests an absolute manual delay on the active
+automatic mapping and pauses observation immediately. Pair `beginGesture()`
+and `endGesture()` to group repeat ticks into a single undo. `auto()` clears
+manual and automatic correction and enables observation. `reset(observe)`
+clears correction using the host's observation policy. `undo()` restores the
+last gesture's previous timing and policy, and `retry()` queues the last failed
+change. `automaticPaused` exposes the current observation policy while timing
+is pending. Successful projection commits timing and undo history.
+
+Capture `snapshot().observationGeneration` when starting an asynchronous
+observation, and pass it to `accept(record, generation)`. Auto, Reset and Undo
+advance this fence. The one-argument `accept` and `resume()` support the initial
+generation and legacy manual freeze. Each record must match the bound server
+generation, media/audio identities, subtitle hash and algorithm version and
+increase the revision for its server generation. After an explicit observation
+restart on an established scope, `bindObservation(record, generation)` may
+adopt the first validated record from a new server generation. Use it for the
+new observation's start response, and `accept` for subsequent records.
+Non-accepted observation states inform status, and accepted status follows
+successful projection. The view leaves canonical cues and playback intact.
 
 This is a bounded projection mechanism. Automatic confidence is an uncalibrated
 heuristic; it does not establish speech acquisition, matching-release accuracy,
