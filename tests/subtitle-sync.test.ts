@@ -321,3 +321,38 @@ it('does not acknowledge a projection superseded during the renderer callback', 
   view.at(15.5, 0);
   expect(view.snapshot().effectiveDelaySeconds).toBe(-0.1);
 });
+
+it('binds a restarted observer once to a new server generation on the same scope', () => {
+  const view = continuous();
+  view.accept(fixed(5, 0.4));
+  view.at(10.5, 0);
+  view.at(15.5, 0);
+  view.manualDelay(-0.1);
+  view.at(15.5, 0);
+  const previous = view.snapshot().observationGeneration;
+  view.auto();
+  const current = view.snapshot().observationGeneration;
+  const first = { ...fixed(1), playback_generation: 'replacement', state: 'observing', correction: null } as const;
+  expect(view.bindObservation(first, previous)).toBe(false);
+  expect(view.bindObservation({ ...first, audio_identity: 'different-dub' }, current)).toBe(false);
+  expect(view.bindObservation({ ...first, algorithm_version: 'invalid' }, current)).toBe(false);
+  expect(view.accept(first, current)).toBe(false);
+  expect(view.bindObservation(first, current)).toBe(true);
+  expect(view.snapshot().observationState).toBe('observing');
+  expect(view.bindObservation({ ...first, playback_generation: 'unrequested' }, current)).toBe(false);
+  expect(view.accept(fixed(99), current)).toBe(false);
+  expect(view.accept({ ...fixed(2, 0.5), playback_generation: 'replacement' }, current)).toBe(true);
+  view.at(15.5, 0);
+  view.at(20.5, 0);
+  expect(view.snapshot()).toMatchObject({
+    active: { playbackGeneration: 'replacement', revision: 2, manualSeconds: 0 },
+    effectiveDelaySeconds: 0.5,
+  });
+  expect(view.undo()).toBe(true);
+  view.at(20.5, 0);
+  expect(view.snapshot()).toMatchObject({
+    active: { playbackGeneration: 'generation', revision: 5, manualSeconds: -0.1 },
+    automaticPaused: true,
+  });
+  expect(view.snapshot().effectiveDelaySeconds).toBeCloseTo(0.3, 8);
+});

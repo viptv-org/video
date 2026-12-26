@@ -3,6 +3,7 @@ import type { CaptionCue } from './captions';
 export interface SubtitleSyncCorrection { readonly anchorUs: number; readonly offsetUs: number; readonly scale: number; }
 export type SubtitleSyncObservationState = 'idle' | SubtitleSyncRecord['state'];
 export interface SubtitleSyncTiming {
+  readonly playbackGeneration: string | null;
   readonly revision: number | null;
   readonly correction: SubtitleSyncCorrection | null;
   readonly manualSeconds: number;
@@ -48,7 +49,7 @@ const MAX_ACTIVE = 32;
 const MAX_VISITS = 128;
 const MAX_SWAP_WAIT_SECONDS = 5;
 const DEFERRED_WINDOW: SubtitleWindow = Object.freeze({ texts: Object.freeze([]), deferred: true });
-const ORIGINAL_TIMING: SubtitleSyncTiming = Object.freeze({ revision: null, correction: null, manualSeconds: 0 });
+const ORIGINAL_TIMING: SubtitleSyncTiming = Object.freeze({ playbackGeneration: null, revision: null, correction: null, manualSeconds: 0 });
 const validIdentity = (value: string) => typeof value === 'string' && value.length > 0 && value.length <= 128 && !/[\u0000-\u0020\u007f]/.test(value);
 
 export class SubtitleSyncView {
@@ -64,6 +65,7 @@ export class SubtitleSyncView {
   private disposed = false;
   private observationGeneration = 0;
   private observationState: SubtitleSyncObservationState = 'idle';
+  private canBindObservation = false;
   private pendingAction?: ActionRequest;
   private pendingAutomatic?: AutomaticRequest;
   private rejected?: TimingRequest;
@@ -73,19 +75,36 @@ export class SubtitleSyncView {
   private rendererAcknowledged = false;
   private presenting = false;
 
-  constructor(cues: readonly CaptionCue[], private readonly generation: string, private readonly subtitleHash: string) {
+  constructor(cues: readonly CaptionCue[], private playbackGeneration: string, private readonly subtitleHash: string) {
     if (cues.length > MAX_CUES || cues.some(c => !Number.isFinite(c.start) || !Number.isFinite(c.end) || c.end <= c.start || c.text.length > 4096) || cues.some((c, i) => i > 0 && c.start < cues[i - 1].start)) throw new Error('Subtitle window exceeds its supported bounds.');
     this.cues = cues.map(c => ({ ...c }));
     let end = -Infinity;
     this.prefixEnd = this.cues.map(c => end = Math.max(end, c.end));
   }
   accept(record: SubtitleSyncRecord, observationGeneration = 0): boolean {
-    if (this.disposed || observationGeneration !== this.observationGeneration || !record || record.version !== 1 || record.playback_generation !== this.generation || record.subtitle_hash !== this.subtitleHash || record.algorithm_version !== 'activity-offset-affine-v1' || !Number.isSafeInteger(record.revision) || record.revision <= this.seenRevision) return false;
+    if (this.disposed || observationGeneration !== this.observationGeneration || record?.playback_generation !== this.playbackGeneration || !this.validRecord(record, this.seenRevision)) return false;
+    return this.adopt(record);
+  }
+  bindObservation(record: SubtitleSyncRecord, observationGeneration: number): boolean {
+    if (this.disposed || this.frozen || !this.canBindObservation || !this.identity || observationGeneration !== this.observationGeneration) return false;
+    if (!record || record.manual || !validIdentity(record.playback_generation)) return false;
+    const changed = record.playback_generation !== this.playbackGeneration;
+    if (!this.validRecord(record, changed ? 0 : this.seenRevision)) return false;
+    this.playbackGeneration = record.playback_generation;
+    this.adopt(record);
+    return true;
+  }
+  private validRecord(record: SubtitleSyncRecord, seenRevision: number): boolean {
+    if (!record || record.version !== 1 || record.subtitle_hash !== this.subtitleHash || record.algorithm_version !== 'activity-offset-affine-v1' || !Number.isSafeInteger(record.revision) || record.revision <= seenRevision) return false;
     if (!validIdentity(record.media_identity) || !validIdentity(record.audio_identity) || typeof record.manual !== 'boolean' || !['observing', 'accepted', 'ambiguous', 'unavailable'].includes(record.state)) return false;
     if (this.identity && (this.identity.media !== record.media_identity || this.identity.audio !== record.audio_identity)) return false;
     const c = record.correction;
     if (c !== null && (!c || typeof c !== 'object' || !Number.isSafeInteger(c.anchorUs) || !Number.isSafeInteger(c.offsetUs) || Math.abs(c.offsetUs) > 30_000_000 || !Number.isFinite(c.scale) || c.scale < 0.98 || c.scale > 1.02)) return false;
-    if (record.state === 'accepted' && c === null) return false;
+    return record.state !== 'accepted' || c !== null;
+  }
+  private adopt(record: SubtitleSyncRecord): boolean {
+    const c = record.correction;
+    this.canBindObservation = false;
     this.seenRevision = record.revision;
     this.identity = { media: record.media_identity, audio: record.audio_identity };
     if (record.manual) {
@@ -104,6 +123,7 @@ export class SubtitleSyncView {
     if (!c) return false;
     if (!this.pendingAutomatic) this.pendingAtSeconds = this.lastTitleSeconds;
     this.pendingAutomatic = { kind: 'automatic', timing: Object.freeze({
+      playbackGeneration: record.playback_generation,
       revision: record.revision,
       correction: Object.freeze({ anchorUs: c.anchorUs, offsetUs: c.offsetUs, scale: c.scale }),
       manualSeconds: this.pendingAction?.timing.manualSeconds ?? this.active.manualSeconds,
@@ -116,6 +136,7 @@ export class SubtitleSyncView {
     if (this.disposed) return;
     const before = this.heldPoint ?? this.appliedPoint();
     this.frozen = true;
+    this.canBindObservation = false;
     this.clearPendingAutomatic();
     this.pendingAction = { kind: 'gesture', timing: Object.freeze({ ...this.active, manualSeconds: seconds }), automaticPaused: true, before };
     this.rejected = undefined;
@@ -128,7 +149,7 @@ export class SubtitleSyncView {
   reset(observeAutomatically: boolean): void {
     if (this.disposed) return;
     this.endGesture();
-    this.restartObservation();
+    this.restartObservation(observeAutomatically);
     this.frozen = !observeAutomatically;
     this.pendingAction = { kind: 'gesture', timing: ORIGINAL_TIMING, automaticPaused: this.frozen, before: this.appliedPoint() };
     this.rejected = undefined;
@@ -137,7 +158,7 @@ export class SubtitleSyncView {
     const point = this.undoTarget();
     if (!point) return false;
     this.endGesture();
-    this.restartObservation();
+    this.restartObservation(!point.automaticPaused);
     this.frozen = point.automaticPaused;
     this.pendingAction = { kind: 'undo', ...point };
     this.rejected = undefined;
@@ -154,9 +175,10 @@ export class SubtitleSyncView {
     this.pendingAutomatic = undefined;
     this.pendingAtSeconds = undefined;
   }
-  private restartObservation(): void {
+  private restartObservation(allowBinding = false): void {
     this.observationGeneration++;
     this.observationState = 'idle';
+    this.canBindObservation = allowBinding;
     this.clearPendingAutomatic();
   }
   resume(): void {
@@ -171,7 +193,7 @@ export class SubtitleSyncView {
       this.pendingAutomatic = this.rejected;
       this.pendingAtSeconds = this.lastTitleSeconds;
     } else {
-      this.restartObservation();
+      this.restartObservation(!this.rejected.automaticPaused);
       this.frozen = this.rejected.automaticPaused;
       this.pendingAction = this.rejected;
     }
